@@ -1,0 +1,9 @@
+{
+  "id": "ink.kina.stp.island",
+  "name": "SmartTeachIsland",
+  "version": "2.0.0",
+  "author": "HelloBang-Dev",
+  "description": "顶栏看板：时钟（课程表、天气在阶段 3 接上）",
+  "entry": "SmartTeachIsland.dll",
+  "apiVersion": "2.0"
+}
