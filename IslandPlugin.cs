@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using SmartTeachPen.Sdk;
 
@@ -324,10 +325,144 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
             Save();
             Rebuild();
         }));
+        var importBtn = Button("导入 CSES 课表", () => { });
+        importBtn.Click += async (_, _) => await ImportCses(importBtn);
+        buttons.Children.Add(importBtn);
         buttons.Children.Add(Button("立即刷新看板", Rebuild));
         panel.Children.Add(buttons);
 
         return new Border { Padding = new Thickness(4), Child = new ScrollViewer { Content = panel } };
+    }
+
+    /// <summary>
+    /// 导入 CSES（ClassIsland 课表交换标准）文件。
+    /// 字段按宽容策略认：科目名从 Subjects（对象带 Name 或纯字符串）、节次从 ClassPlans/每天/Classes
+    /// 里取 Subject / SubjectId / SubjectName + StartTime / EndTime，按起始时间自动排出节次顺序。
+    /// </summary>
+    private async Task ImportCses(Control anchor)
+    {
+        var top = TopLevel.GetTopLevel(anchor);
+        if (top is null) return;
+
+        IReadOnlyList<IStorageFile> picked;
+        try
+        {
+            picked = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "选择 CSES 课表",
+                AllowMultiple = false,
+                FileTypeFilter = new[]
+                {
+                    new FilePickerFileType("CSES 课表") { Patterns = new[] { "*.cses", "*.json" } },
+                    FilePickerFileTypes.All
+                }
+            });
+        }
+        catch { return; }
+        if (picked.Count == 0) return;
+
+        System.Text.Json.Nodes.JsonNode? root;
+        try
+        {
+            await using var s = await picked[0].OpenReadAsync();
+            root = await System.Text.Json.Nodes.JsonNode.ParseAsync(s);
+        }
+        catch { return; }
+        if (root is not System.Text.Json.Nodes.JsonObject obj) return;
+
+        // 科目名表（用来把 SubjectId 换成名字）
+        var names = new List<string>();
+        if (obj["Subjects"] is System.Text.Json.Nodes.JsonArray subs)
+            foreach (var n in subs)
+            {
+                if (n is System.Text.Json.Nodes.JsonObject so) names.Add(Str(so["Name"]));
+                else names.Add(Str(n));
+            }
+
+        var plans = obj["ClassPlans"] as System.Text.Json.Nodes.JsonObject
+                    ?? obj["Timetable"] as System.Text.Json.Nodes.JsonObject;
+        if (plans is null) return;
+
+        var dayKeys = new[] { "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday" };
+        var dayTimes = new List<List<(string Start, string End, string Subject)>>();
+        for (var d = 0; d < 7; d++) dayTimes.Add(new List<(string, string, string)>());
+
+        for (var d = 0; d < 7; d++)
+        {
+            System.Text.Json.Nodes.JsonNode? dayNode = null;
+            foreach (var kv in plans)
+                if (kv.Key.Equals(dayKeys[d], StringComparison.OrdinalIgnoreCase) || kv.Key == d.ToString())
+                    dayNode = kv.Value;
+            if (dayNode is not System.Text.Json.Nodes.JsonObject dobj) continue;
+            if (dobj["Classes"] is not System.Text.Json.Nodes.JsonArray classes) continue;
+
+            foreach (var c in classes)
+            {
+                if (c is not System.Text.Json.Nodes.JsonObject co) continue;
+                var name = Str(co["Subject"]);
+                if (string.IsNullOrWhiteSpace(name) && co["SubjectId"] is { } sid &&
+                    sid is System.Text.Json.Nodes.JsonValue sv && sv.TryGetValue<int>(out var si) &&
+                    si >= 0 && si < names.Count)
+                    name = names[si];
+                if (string.IsNullOrWhiteSpace(name)) name = Str(co["SubjectName"]);
+                if (string.IsNullOrWhiteSpace(name)) name = Str(co["Course"]);
+
+                var start = Clock(Str(co["StartTime"]));
+                var end = Clock(Str(co["EndTime"]));
+                if (start.Length == 0) continue;
+                dayTimes[d].Add((start, end, name));
+            }
+        }
+
+        var starts = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var list in dayTimes)
+            foreach (var t in list)
+                starts.Add(t.Start);
+        if (starts.Count == 0) return;
+
+        var periods = starts.Select((s, i) => new Period($"第 {i + 1} 节", s, s)).ToList();
+        var ends = new Dictionary<string, string>();
+        foreach (var list in dayTimes)
+            foreach (var t in list)
+                if (t.End.Length > 0 && !ends.ContainsKey(t.Start)) ends[t.Start] = t.End;
+        for (var i = 0; i < periods.Count; i++)
+        {
+            if (ends.TryGetValue(periods[i].Start, out var e)) periods[i].End = e;
+            else periods[i].End = i + 1 < periods.Count ? periods[i + 1].Start : periods[i].Start;
+        }
+
+        var grid = new List<List<string>>();
+        for (var d = 0; d < 7; d++)
+        {
+            var row = Enumerable.Repeat("", periods.Count).ToList();
+            foreach (var t in dayTimes[d])
+            {
+                var idx = periods.FindIndex(p => p.Start == t.Start);
+                if (idx >= 0 && string.IsNullOrWhiteSpace(row[idx])) row[idx] = t.Subject;
+            }
+            grid.Add(row);
+        }
+
+        _cfg.Periods = periods;
+        _cfg.Subjects = grid;
+        _cfg.ShowTimetable = true;
+        Save();
+        Rebuild();
+    }
+
+    private static string Str(System.Text.Json.Nodes.JsonNode? n) =>
+        n is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) ? s?.Trim() ?? "" : "";
+
+    /// <summary>把 08:00:00 / 8:00 / 08:00 一律折算成 HH:mm。</summary>
+    private static string Clock(string raw)
+    {
+        var t = raw.Trim();
+        if (t.Length == 0) return "";
+        if (TimeSpan.TryParse(t, out var ts)) return $"{ts.Hours:D2}:{ts.Minutes:D2}";
+        var parts = t.Split(':');
+        if (parts.Length >= 2 && int.TryParse(parts[0], out var h) && int.TryParse(parts[1].Trim(), out var m))
+            return $"{h:D2}:{m:D2}";
+        return "";
     }
 
     private static Control Cell(Control c, int col, int row)
