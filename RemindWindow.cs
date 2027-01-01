@@ -15,7 +15,7 @@ namespace SmartTeachIsland;
 /// <summary>CI 同款横幅提醒：贴着顶栏下沿、与顶栏同宽同色，左边图标圆牌、中间标题+正文、底部倒计时条。</summary>
 public sealed class RemindWindow : Window
 {
-    private const double LifeMs = 5200;
+    private const double LifeMsDefault = 5000;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -40,10 +40,12 @@ public sealed class RemindWindow : Window
     private readonly DispatcherTimer _life;
     private readonly Border _fill = new();
     private double _barWidth;
+    private readonly double _lifeMs;
 
-    public RemindWindow(string title, string message, string glyph, bool topmost)
+    public RemindWindow(string title, string message, string glyph, bool topmost, double seconds = 5)
     {
-        WindowDecorations = WindowDecorations.None;
+        _lifeMs = seconds > 0 ? seconds * 1000 : LifeMsDefault;
+        SystemDecorations = SystemDecorations.None;
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         Background = Brushes.Transparent;
         Topmost = topmost;
@@ -173,13 +175,13 @@ public sealed class RemindWindow : Window
         var tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         tick.Tick += (_, _) =>
         {
-            var left = 1 - sw.Elapsed.TotalMilliseconds / LifeMs;
+            var left = 1 - sw.Elapsed.TotalMilliseconds / _lifeMs;
             _fill.Width = Math.Max(0, _barWidth * left);
         };
         tick.Start();
         Closed += (_, _) => tick.Stop();
 
-        _life = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(LifeMs) };
+        _life = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(_lifeMs) };
         _life.Tick += (_, _) =>
         {
             _life.Stop();
@@ -203,7 +205,7 @@ public sealed class EffectOverlay : Window
 {
     public EffectOverlay()
     {
-        WindowDecorations = WindowDecorations.None;
+        SystemDecorations = SystemDecorations.None;
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         Background = Brushes.Transparent;
         Topmost = true;
@@ -281,6 +283,9 @@ public static class ReminderEngine
 
     private static void Tick()
     {
+        // 自习课作业看板正铺着时不要弹横幅，别挡住作业
+        if (Reminders.StudyFocus()) return;
+
         // 触发文件：写一行文本即弹一条提醒（外部/自动化自检用）
         try
         {
@@ -354,6 +359,7 @@ public static class ReminderEngine
         return TimeSpan.TryParse(hhmm.Trim(), out var t) ? t : null;
     }
 }
+
 
 
 

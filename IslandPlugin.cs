@@ -271,12 +271,24 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
         if (_bar is not null && _bar.IsVisible)
         {
             _bar.Apply(_cfg);
+            // 兜底：渲染入口被旧 bar 的 Closed 清掉过就补回来
+            Reminders.InlineShow ??= (title, message, glyph, seconds) => _bar?.Flash(title, message, glyph, seconds);
             return;
         }
-        _bar?.Close();
+        var old = _bar;
         _bar = new IslandBar(_cfg);
-        _bar.Closed += (_, _) => _bar = null;
-        _bar.Show();
+        var bar = _bar;
+        bar.Closed += (_, _) =>
+        {
+            // 重建时旧 bar 的 Closed 会晚一步才来，别把新 bar 的渲染入口一起清掉
+            if (!ReferenceEquals(_bar, bar)) return;
+            _bar = null;
+            Reminders.InlineShow = null;
+        };
+        // 提醒不再单开窗口，直接画进顶栏这一条
+        Reminders.InlineShow = (title, message, glyph, seconds) => _bar?.Flash(title, message, glyph, seconds);
+        bar.Show();
+        old?.Close();
     }
 
     private void Rebuild()
@@ -1010,7 +1022,7 @@ internal sealed class IslandBar : Window
     public IslandBar(IslandConfig cfg)
     {
         _cfg = cfg;
-        WindowDecorations = Avalonia.Controls.WindowDecorations.None;
+        SystemDecorations = SystemDecorations.None;
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         Background = Brushes.Transparent;
         Topmost = true;
@@ -1175,6 +1187,7 @@ internal sealed class IslandBar : Window
 
     private void SetGhost(bool on)
     {
+        if (on && _flashing) return;   // 提醒正在显示时保持全亮，不淡化
         if (_ghosted == on) return;
         _ghosted = on;
         if (on)
@@ -1252,6 +1265,7 @@ internal sealed class IslandBar : Window
 
     private void Tick()
     {
+        ApplyStudyFocus();
         var now = DateTime.Now;
         var time = _cfg.Hour24
             ? now.ToString(_cfg.ShowSeconds ? "HH mm ss" : "HH mm")
@@ -1261,6 +1275,21 @@ internal sealed class IslandBar : Window
 
         UpdateWeather();
         UpdateLesson(now);
+    }
+
+    /// <summary>自习课作业看板铺着的时候整条顶栏收起，看板收了再回来。</summary>
+    private bool _hiddenByFocus;
+    private void ApplyStudyFocus()
+    {
+        var on = Reminders.StudyFocus();
+        if (on == _hiddenByFocus) return;
+        _hiddenByFocus = on;
+        try
+        {
+            if (on) Hide();
+            else Show();
+        }
+        catch { }
     }
 
     private void UpdateWeather()
@@ -1338,6 +1367,127 @@ internal sealed class IslandBar : Window
     /// <summary>顶栏在屏幕上占的矩形（物理像素），提醒横幅贴着它往下排。</summary>
     public static PixelRect LastRect { get; private set; }
 
+    // ---------- 提醒直接渲染进顶栏 ----------
+
+    private Control? _flashSaved;
+    private DispatcherTimer? _flashTimer;
+    private bool _flashing;
+
+    /// <summary>把一条提醒画进顶栏本身：图标 + 标题 + 说明 + 走完就消失的进度线，不另开窗口。seconds 是停留几秒。</summary>
+    public void Flash(string title, string message, string glyph, double seconds = 5)
+    {
+        var s = _cfg.FontScale <= 0 ? 1 : _cfg.FontScale;
+        Restore();
+        _flashSaved ??= _shell.Child;
+        _flashing = true;
+
+        var line = new Border
+        {
+            Height = 2.5 * s,
+            Width = 0,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(Color.Parse("#FF2EC4A6"))
+        };
+
+        var icon = new Border
+        {
+            Width = 30 * s,
+            Height = 30 * s,
+            CornerRadius = new CornerRadius(15 * s),
+            Background = new SolidColorBrush(Color.Parse("#24FFFFFF")),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = glyph,
+                FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets"),
+                FontSize = 15 * s,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+
+        var texts = new StackPanel
+        {
+            Spacing = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = title,
+                    FontSize = 14.5 * s,
+                    LineHeight = 18 * s,
+                    FontWeight = FontWeight.SemiBold,
+                    Foreground = Brushes.White,
+                    FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI")
+                },
+                new TextBlock
+                {
+                    Text = message,
+                    FontSize = 12 * s,
+                    LineHeight = 16 * s,
+                    Foreground = new SolidColorBrush(Color.Parse("#C9FFFFFF")),
+                    FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 430 * s
+                }
+            }
+        };
+
+        var head = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 11 * s,
+            MinWidth = 420 * s,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { icon, texts }
+        };
+
+        _shell.Padding = new Thickness(18 * s, 9 * s, 18 * s, 11 * s);
+        _shell.Child = new StackPanel { Spacing = 5 * s, Children = { head, line } };
+        Dispatcher.UIThread.Post(Place, DispatcherPriority.Loaded);
+
+        // CI 同款渲染：整条淡入 + 图标轻微呼吸，进度线按设定秒数走满
+        icon.RenderTransform = new ScaleTransform(1, 1);
+        _shell.Opacity = 0.35;
+        Dispatcher.UIThread.Post(() => _shell.Opacity = 1, DispatcherPriority.Loaded);
+
+        var total = Math.Max(1000, seconds * 1000);
+        const int step = 40;
+        double elapsed = 0;
+        _flashTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(step) };
+        _flashTimer.Tick += (_, _) =>
+        {
+            elapsed += step;
+            var inner = Math.Max(1, _shell.Bounds.Width - _shell.Padding.Left - _shell.Padding.Right);
+            line.Width = Math.Max(0, inner * (1 - elapsed / total));
+            if (icon.RenderTransform is ScaleTransform st)
+            {
+                var k = 1 + 0.07 * Math.Sin(elapsed / 210.0);
+                st.ScaleX = k;
+                st.ScaleY = k;
+            }
+            if (elapsed < total) return;
+            Restore();
+            Dispatcher.UIThread.Post(Place, DispatcherPriority.Loaded);
+        };
+        _flashTimer.Start();
+    }
+
+    private void Restore()
+    {
+        _flashTimer?.Stop();
+        _flashTimer = null;
+        _flashing = false;
+        _shell.Opacity = 1;
+        if (_flashSaved is null) return;
+        var s = _cfg.FontScale <= 0 ? 1 : _cfg.FontScale;
+        _shell.Padding = new Thickness(22 * s, 9 * s);
+        _shell.Child = _flashSaved;
+        _flashSaved = null;
+    }
+
     private void Place()
     {
         var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
@@ -1352,6 +1502,7 @@ internal sealed class IslandBar : Window
         LastRect = new PixelRect(x, y, w, h);
     }
 }
+
 
 
 

@@ -17,6 +17,9 @@ public sealed class ReminderSettings
 {
     public bool Enabled { get; set; } = true;
 
+    /// <summary>一条提醒在屏幕上停留几秒（提醒页可改）。</summary>
+    public double Duration { get; set; } = 5;
+
     // 语音
     public bool Voice { get; set; } = true;
     public bool VoiceDefault { get; set; } = true;
@@ -89,6 +92,29 @@ public static class Reminders
 
     public static ReminderSettings Cfg { get; private set; } = new();
 
+    /// <summary>顶栏在线时的内嵌渲染入口：把提醒直接画进 STI 主界面那一条（title, message, glyph, 秒数）。</summary>
+    public static Action<string, string, string, double>? InlineShow;
+
+    /// <summary>一条提醒停留几秒，统一从这里取。</summary>
+    public static double Duration => Math.Clamp(Cfg.Duration <= 0 ? 5 : Cfg.Duration, 1, 30);
+
+    /// <summary>
+    /// 自习课全屏作业看板是否正铺着（STW 插件每秒刷新一次标记文件）。
+    /// 铺着的时候顶栏和横幅提醒一律让位，别压在作业上。
+    /// </summary>
+    public static bool StudyFocus()
+    {
+        try
+        {
+            var f = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SmartTeachPen", "data", "plugins", "ink.kina.stp.stw", "data", "focus.on");
+            if (!File.Exists(f)) return false;
+            return (DateTime.UtcNow - File.GetLastWriteTimeUtc(f)).TotalSeconds < 30;
+        }
+        catch { return false; }
+    }
+
     private static string Dir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SmartTeachPen", "data", "plugins", "ink.kina.stp.island");
@@ -128,13 +154,36 @@ public static class Reminders
     public static void Show(string title, string message, string glyph = "\uE7ED")
     {
         if (!Cfg.Enabled) return;
+        // 自习课作业看板铺着的时候不弹横幅，别挡住作业
+        if (StudyFocus()) return;
         Speak(title, message);
+
+        // 顶栏在的时候直接把提醒画进顶栏那一条，不另起窗口、不多一行
+        var inline = InlineShow;
+        if (inline is not null)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    // CI 同款：提醒时来一发全屏强调特效，再让顶栏原地变成横幅
+                    if (Cfg.Topmost && Cfg.Effect && Cfg.EffectQuality > 0) EffectOverlay.Play();
+                    inline(title, message, glyph, Duration);
+                }
+                catch (Exception ex)
+                {
+                    try { File.AppendAllText(Path.Combine(Dir, "remind.log"), $"{DateTime.Now:HH:mm:ss} {ex}\r\n"); } catch { }
+                }
+            });
+            return;
+        }
+
         Dispatcher.UIThread.Post(() =>
         {
             try
             {
                 if (Cfg.Topmost && Cfg.Effect && Cfg.EffectQuality > 0) EffectOverlay.Play();
-                var w = new RemindWindow(title, message, glyph, Cfg.Topmost);
+                var w = new RemindWindow(title, message, glyph, Cfg.Topmost, Duration);
                 Open.Add(w);
                 w.Closed += (_, _) => Open.Remove(w);
                 w.Show();
@@ -152,7 +201,7 @@ public static class Reminders
     {
         if (!Cfg.Voice) return;
         var line = string.IsNullOrWhiteSpace(message) ? title : $"{title}。{message}";
-        line = line.Replace("\r", " ").Replace("\n", " ").Replace("。", "，").TrimEnd('，', ' ');
+        line = line.Replace("\r", " ").Replace("\n", " ").Trim();
         try { Say?.Invoke(line); }
         catch { }
     }
@@ -244,6 +293,56 @@ public static class Reminders
         eg.Children.Add(en);
         enableCard.Child = eg;
         root.Children.Add(enableCard);
+
+        // 提醒显示时长（秒）
+        var durCard = Card();
+        var durStack = new StackPanel { Spacing = 12 };
+        var durHead = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        durHead.Children.Add(Icon("\uE823", accent));
+        var durText = new StackPanel { Spacing = 3, Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        durText.Children.Add(new TextBlock { Text = "提醒显示时长", FontSize = 14, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White });
+        durText.Children.Add(new TextBlock
+        {
+            Text = "每条提醒在屏幕上停留几秒，上下课提醒和试一条提醒都按这个时长。",
+            FontSize = 11.5,
+            Foreground = new SolidColorBrush(Color.Parse("#9AA0A6")),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 520
+        });
+        Grid.SetColumn(durText, 1);
+        durHead.Children.Add(durText);
+
+        var durValue = new TextBlock
+        {
+            Text = $"{Math.Clamp(Cfg.Duration <= 0 ? 5 : Cfg.Duration, 1, 30):0.#} 秒",
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = new SolidColorBrush(accent),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(durValue, 2);
+        durHead.Children.Add(durValue);
+        durStack.Children.Add(durHead);
+
+        var durSlider = new Slider
+        {
+            Minimum = 1,
+            Maximum = 30,
+            Value = Math.Clamp(Cfg.Duration <= 0 ? 5 : Cfg.Duration, 1, 30),
+            TickFrequency = 1,
+            IsSnapToTickEnabled = true,
+            Width = 560,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+        durSlider.ValueChanged += (_, _) =>
+        {
+            Cfg.Duration = Math.Round(durSlider.Value);
+            durValue.Text = $"{Cfg.Duration:0.#} 秒";
+            Save();
+        };
+        durStack.Children.Add(durSlider);
+        durCard.Child = durStack;
+        root.Children.Add(durCard);
 
         // 两个页签
         var body = new Border { Child = new StackPanel() };
@@ -425,7 +524,7 @@ public static class Reminders
         sndBody.Children.Add(LabelRow("音效音量"));
         sndBody.Children.Add(Slider4(Cfg.SoundVolume, v => { Cfg.SoundVolume = v; Save(); }));
         sndBody.Children.Add(LabelRow("自定义音效"));
-        var snd = new TextBox { Text = Cfg.SoundPath, PlaceholderText = "（默认音效）", FontSize = 12 };
+        var snd = new TextBox { Text = Cfg.SoundPath, Watermark = "（默认音效）", FontSize = 12 };
         snd.TextChanged += (_, _) => { Cfg.SoundPath = snd.Text ?? ""; Save(); };
         sndBody.Children.Add(snd);
 
@@ -569,6 +668,7 @@ public static class Reminders
         return card;
     }
 }
+
 
 
 
