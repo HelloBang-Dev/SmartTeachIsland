@@ -21,7 +21,7 @@ public sealed class ReminderSettings
     public bool Voice { get; set; } = true;
     public bool VoiceDefault { get; set; } = true;
     public string VoiceEngine { get; set; } = "EdgeTTS";
-    public string VoiceName { get; set; } = "Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)";
+    public string VoiceName { get; set; } = "";
     public double VoiceVolume { get; set; } = 70;
     public string VoiceTest { get; set; } = "风带来了故事的种子，时间使之发芽。";
 
@@ -122,9 +122,13 @@ public static class Reminders
 
     private static readonly List<RemindWindow> Open = new();
 
+    /// <summary>TTS 朗读入口：由插件在 OnLoad 里接到主程序的 TTS 服务（系统语音 / Edge 神经语音）。</summary>
+    public static Action<string>? Say;
+
     public static void Show(string title, string message, string glyph = "\uE7ED")
     {
         if (!Cfg.Enabled) return;
+        Speak(title, message);
         Dispatcher.UIThread.Post(() =>
         {
             try
@@ -136,24 +140,61 @@ public static class Reminders
                 w.Show();
                 Stack();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                try { File.AppendAllText(Path.Combine(Dir, "remind.log"), $"{DateTime.Now:HH:mm:ss} {ex}\r\n"); } catch { }
+            }
         });
     }
+
+    /// <summary>按设置里的语音开关，把这条提醒念出来（标题 + 正文）。</summary>
+    public static void Speak(string title, string message)
+    {
+        if (!Cfg.Voice) return;
+        var line = string.IsNullOrWhiteSpace(message) ? title : $"{title}。{message}";
+        line = line.Replace("\r", " ").Replace("\n", " ").Replace("。", "，").TrimEnd('，', ' ');
+        try { Say?.Invoke(line); }
+        catch { }
+    }
+
+    /// <summary>没有宿主 TTS 时的兜底：用 Windows 自带语音念一句。</summary>
+    public static void NativeSay(string text)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell",
+                Arguments = $"-NoProfile -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate=0; $s.Speak('{text.Replace("'", "''")}')\"",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            };
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch { }
+    }
+
+    /// <summary>横幅尺寸变了之后重新排一下位置。</summary>
+    public static void Relayout() => DispatcherTimer.RunOnce(Stack, TimeSpan.FromMilliseconds(80));
 
     private static void Stack()
     {
         if (Open.Count == 0) return;
         var screen = Open[0].Screens.Primary;
         var area = screen?.WorkingArea ?? new PixelRect(0, 0, 1920, 1080);
-        double y = area.Y + 90;
+        var bar = IslandBar.LastRect;
+        double y = bar.Height > 0 ? bar.Bottom + 8 : area.Y + 80;
         foreach (var w in Open.ToArray())
         {
-            var sc = w.RenderScaling;
+            var sc = w.RenderScaling <= 0 ? 1 : w.RenderScaling;
             var wpx = (int)(w.Bounds.Width * sc);
             var hpx = (int)(w.Bounds.Height * sc);
             if (wpx <= 0 || hpx <= 0) continue;
-            w.Position = new PixelPoint(area.X + (area.Width - wpx) / 2, (int)y);
-            y += hpx + 12;
+            var x = bar.Width > 0
+                ? bar.X + (bar.Width - wpx) / 2
+                : area.X + (area.Width - wpx) / 2;
+            w.PlaceTo(x, (int)y);
+            y += hpx + 6;
         }
     }
 
@@ -322,15 +363,20 @@ public static class Reminders
         {
             ItemsSource = new[]
             {
-                "Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)",
-                "Microsoft Yunxi Online (Natural) - Chinese (Mainland)",
-                "Microsoft Xiaoyi Online (Natural) - Chinese (Mainland)"
+                "（跟随主程序设置）",
+                "晓晓 · 女声（默认，最自然）",
+                "晓伊 · 女声（偏年轻）",
+                "云希 · 男声（青年）",
+                "云扬 · 男声（播报腔）"
             },
             FontSize = 12,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         who.SelectedIndex = Math.Max(0, who.ItemsSource.Cast<string>().ToList().IndexOf(Cfg.VoiceName));
-        who.SelectionChanged += (_, _) => { if (who.SelectedItem is string s) { Cfg.VoiceName = s; Save(); } };
+        who.SelectionChanged += (_, _) =>
+        {
+            if (who.SelectedItem is string s) { Cfg.VoiceName = who.SelectedIndex <= 0 ? "" : s; Save(); }
+        };
         voiceBody.Children.Add(who);
         voiceBody.Children.Add(new TextBlock
         {
@@ -339,13 +385,24 @@ public static class Reminders
             Foreground = new SolidColorBrush(Color.Parse("#8A9099")),
             TextWrapping = TextWrapping.Wrap
         });
-        voiceBody.Children.Add(LabelRow("语音音量"));
-        voiceBody.Children.Add(Slider4(Cfg.VoiceVolume, v => { Cfg.VoiceVolume = v; Save(); }));
-
         voiceBody.Children.Add(LabelRow("测试朗读文本"));
         var tts = new TextBox { Text = Cfg.VoiceTest, FontSize = 12 };
         tts.TextChanged += (_, _) => { Cfg.VoiceTest = tts.Text ?? ""; Save(); };
         voiceBody.Children.Add(tts);
+
+        var trySay = new Button
+        {
+            Content = "试听",
+            FontSize = 12,
+            Padding = new Thickness(16, 6),
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+        trySay.Click += (_, _) =>
+        {
+            var text = string.IsNullOrWhiteSpace(Cfg.VoiceTest) ? "测试一下声音" : Cfg.VoiceTest;
+            try { Say?.Invoke(text); } catch { }
+        };
+        voiceBody.Children.Add(trySay);
 
         // 特效
         body.Children.Add(ExpandCard("\uE8F1", "启用提醒强调特效", "启用后，发出提醒时会播放全屏强调特效。",
@@ -512,6 +569,9 @@ public static class Reminders
         return card;
     }
 }
+
+
+
 
 
 

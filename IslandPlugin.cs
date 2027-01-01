@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -27,12 +28,42 @@ public sealed class IslandConfig
     /// <summary>顶栏组件的排列顺序，取值 clock / weather / timetable。</summary>
     public List<string> Order { get; set; } = DefaultOrder();
 
+    /// <summary>版式版本：2 = 时间/日期/天气/课程一条横排（按设计稿）。老配置读进来会自动升级顺序。</summary>
+    public int LayoutVersion { get; set; }
+
     public static List<string> DefaultOrder() => new() { "clock", "weather", "timetable" };
 
     public List<Period> Periods { get; set; } = Period.Default();
     /// <summary>7 天（周一..周日）每天一套科目名，长度跟 Periods 一致。</summary>
     public List<List<string>> Subjects { get; set; } = DefaultSubjects();
     public int FirstDayOfWeek { get; set; } = 1; // 1 = 周一
+
+    /// <summary>当前课表档案名（导入 CSES 时记下文件名）。</summary>
+    public string ProfileName { get; set; } = "";
+    /// <summary>临时课表生效日期（yyyy-MM-dd），只对这一天覆盖。</summary>
+    public string TempDate { get; set; } = "";
+    /// <summary>临时课表的科目覆盖，空串表示沿用当天原科目。</summary>
+    public List<string> TempSubjects { get; set; } = new();
+    /// <summary>换课历史，两两一组记下被互换的星期下标，供撤销用。</summary>
+    public List<int> SwapLog { get; set; } = new();
+
+    /// <summary>某一天实际要上的科目：临时课表命中当天就用临时表，否则用档案里的日常课表。</summary>
+    public List<string> SubjectsOn(DateTime date)
+    {
+        var day = ((int)date.DayOfWeek + 6) % 7;
+        var daily = day < Subjects.Count ? Subjects[day] : new List<string>();
+        if (TempDate == date.ToString("yyyy-MM-dd") && TempSubjects.Count > 0)
+        {
+            var merged = new List<string>();
+            for (var i = 0; i < Periods.Count; i++)
+            {
+                var t = i < TempSubjects.Count ? TempSubjects[i] : "";
+                merged.Add(string.IsNullOrWhiteSpace(t) ? (i < daily.Count ? daily[i] : "") : t);
+            }
+            return merged;
+        }
+        return daily;
+    }
 
     public static List<Period> Default() => new()
     {
@@ -57,6 +88,12 @@ public sealed class IslandConfig
     public IslandConfig Normalize()
     {
         FontScale = Math.Clamp(FontScale, 0.8, 1.8);
+        // 老配置里的顺序（课表在前）升级到设计稿的顺序：时间 → 天气 → 课程
+        if (LayoutVersion < 2)
+        {
+            LayoutVersion = 2;
+            Order = DefaultOrder();
+        }
         if (Periods.Count == 0) Periods = Default();
         while (Subjects.Count < 7) Subjects.Add(Enumerable.Repeat("", Periods.Count).ToList());
         for (var i = 0; i < Subjects.Count; i++)
@@ -73,6 +110,9 @@ public sealed class IslandConfig
         foreach (var id in known)
             if (!clean.Contains(id)) clean.Add(id);
         Order = clean;
+
+        while (TempSubjects.Count < Periods.Count) TempSubjects.Add("");
+        if (TempSubjects.Count > Periods.Count) TempSubjects = TempSubjects.Take(Periods.Count).ToList();
 
         return this;
     }
@@ -111,6 +151,23 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
         _host = host;
         Load();
         Reminders.Load();
+        // 提醒朗读接到 STP 的 TTS 服务（系统语音 / Edge 神经语音），引擎与说话人用插件设置里的
+        Reminders.Say = text =>
+        {
+            try
+            {
+                if (_host is not null)
+                {
+                    var sapi = Reminders.Cfg.VoiceEngine == "系统 TTS";
+                    var voice = sapi ? "" : Reminders.Cfg.VoiceName;
+                    _host.Speak(text, sapi ? "sapi" : "edge", voice, 0);
+                    return;
+                }
+            }
+            catch { }
+            Reminders.NativeSay(text);
+        };
+        CiBridge.Attach(host);
         ReminderEngine.Attach(_cfg);
         StartWatch();
         Dispatcher.UIThread.Post(Show);
@@ -119,6 +176,8 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     public void OnUnload()
     {
         StopWatch();
+        Reminders.Say = null;
+        CiBridge.Detach();
         ReminderEngine.Detach();
         Dispatcher.UIThread.Post(() => _bar?.Close());
         _bar = null;
@@ -231,6 +290,10 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     {
         yield return new StpSettingsPage("island", "SmartTeachIsland", "\uE823", BuildPage);
         yield return new StpSettingsPage("reminder", "提醒设置", "\uE7ED", Reminders.BuildPage);
+        yield return new StpSettingsPage("sti.profile", "编辑档案", "\uE8A5", BuildProfilePage);
+        yield return new StpSettingsPage("sti.swap", "换课", "\uE8AB", BuildSwapPage);
+        yield return new StpSettingsPage("sti.temp", "临时课表", "\uE787", BuildTempPage);
+        yield return new StpSettingsPage("sti.ui", "编辑 STI 界面", "\uEA86", BuildUiPage);
     }
 
     // ---------------- 设置页 ----------------
@@ -339,7 +402,246 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     }
 
     /// <summary>
-    /// 导入 CSES（ClassIsland 课表交换标准）文件。
+    /// 编辑 STI 界面：顶栏预览 + 组件清单（顺序/开关）+ 组件库 + 整体字号。
+    /// 这一页就是 STI 的专属菜单，STP 设置里的「组件」页只放一个跳进来的链接。
+    /// </summary>
+    private Control BuildUiPage()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = "编辑 STI 界面", FontSize = 18, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Gray });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "组件清单、顺序、字号都在这里改，顶栏立即生效。",
+            FontSize = 12,
+            Foreground = Brushes.Gray
+        });
+
+        panel.Children.Add(Caption("顶栏预览"));
+        panel.Children.Add(PreviewStrip());
+
+        panel.Children.Add(Caption("组件清单"));
+        foreach (var id in (_cfg.Order ?? IslandConfig.DefaultOrder()).ToArray())
+            panel.Children.Add(OrderRow(id));
+
+        panel.Children.Add(Caption("组件库"));
+        var lib = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var id in IslandConfig.DefaultOrder()) lib.Children.Add(LibCard(id));
+        panel.Children.Add(lib);
+
+        panel.Children.Add(Caption("整体字号"));
+        var slider = new Slider { Minimum = 0.8, Maximum = 1.8, Value = _cfg.FontScale, Width = 260, TickFrequency = 0.05 };
+        slider.ValueChanged += (_, e) =>
+        {
+            _cfg.FontScale = Math.Round(e.NewValue, 2);
+            Save();
+            _bar?.Apply(_cfg);
+        };
+        panel.Children.Add(slider);
+
+        return new Border { Padding = new Thickness(4), Child = new ScrollViewer { Content = panel } };
+    }
+
+    private static TextBlock Caption(string text) =>
+        new() { Text = text, FontSize = 12, Foreground = Brushes.Gray, Margin = new Thickness(0, 6, 0, 0) };
+
+    private static (string Name, string Glyph, string Desc) Meta(string id) => id switch
+    {
+        "clock" => ("时钟", "\uE916", "现在的时间与日期"),
+        "weather" => ("天气", "\uE706", "温度与天气文案"),
+        _ => ("课表", "\uE8A7", "当前与下一节课")
+    };
+
+    /// <summary>跟真看板同一套排版的示例条：深色玻璃底 + 竖线 + 各组件示例值。</summary>
+    private Control PreviewStrip()
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14 * _cfg.FontScale, VerticalAlignment = VerticalAlignment.Center };
+        var shown = (_cfg.Order ?? IslandConfig.DefaultOrder())
+            .Where(id => id switch
+            {
+                "clock" => _cfg.ShowClock,
+                "weather" => _cfg.ShowWeather,
+                _ => _cfg.ShowTimetable
+            }).ToArray();
+
+        for (var i = 0; i < shown.Length; i++)
+        {
+            if (i > 0)
+                row.Children.Add(new Border
+                {
+                    Width = 1,
+                    Height = 22,
+                    Background = new SolidColorBrush(Color.Parse("#33FFFFFF")),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+            var block = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            switch (shown[i])
+            {
+                case "clock":
+                    block.Children.Add(new TextBlock { Text = "08:45", FontSize = 24 * _cfg.FontScale, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White });
+                    block.Children.Add(new TextBlock { Text = "12月31日 周四", FontSize = 10 * _cfg.FontScale, Foreground = Brushes.White, Opacity = 0.75 });
+                    break;
+                case "weather":
+                    block.Children.Add(new TextBlock { Text = "26° 多云", FontSize = 14 * _cfg.FontScale, Foreground = new SolidColorBrush(Color.Parse("#FFE9B44C")) });
+                    block.Children.Add(new TextBlock { Text = "18~27°", FontSize = 10 * _cfg.FontScale, Foreground = Brushes.White, Opacity = 0.72 });
+                    break;
+                default:
+                    block.Children.Add(new TextBlock { Text = "第 3 节 · 数学", FontSize = 13 * _cfg.FontScale, FontWeight = FontWeight.SemiBold, Foreground = Brushes.White });
+                    block.Children.Add(new TextBlock { Text = "09:55 开始", FontSize = 10 * _cfg.FontScale, Foreground = Brushes.White, Opacity = 0.72 });
+                    break;
+            }
+            row.Children.Add(block);
+        }
+
+        if (shown.Length == 0)
+            row.Children.Add(new TextBlock { Text = "三块都关掉了，顶栏会是空的。", FontSize = 12, Foreground = Brushes.White, Opacity = 0.6 });
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Color.Parse("#EE121216")),
+            Padding = new Thickness(14, 9),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = row
+        };
+    }
+
+    /// <summary>组件清单里的一行：图标 + 名称/说明 + 上移 / 下移 / 开关。</summary>
+    private Control OrderRow(string id)
+    {
+        var (name, glyph, desc) = Meta(id);
+        var order = (_cfg.Order ?? IslandConfig.DefaultOrder()).ToList();
+        var i = order.IndexOf(id);
+        var on = id switch
+        {
+            "clock" => _cfg.ShowClock,
+            "weather" => _cfg.ShowWeather,
+            _ => _cfg.ShowTimetable
+        };
+
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        grid.Children.Add(new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Margin = new Thickness(0, 0, 10, 0),
+            Background = new SolidColorBrush(Color.Parse("#222EC4A6")),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = glyph,
+                FontSize = 14,
+                FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets"),
+                Foreground = new SolidColorBrush(Color.Parse("#FF2EC4A6")),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        });
+
+        var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(new TextBlock { Text = name, FontSize = 13 });
+        text.Children.Add(new TextBlock { Text = desc, FontSize = 11, Foreground = Brushes.Gray });
+        grid.Children.Add(text);
+        Grid.SetColumn(text, 1);
+
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        right.Children.Add(ArrowBtn("\uE70E", "上移", i > 0, () => MoveOrder(id, -1)));
+        right.Children.Add(ArrowBtn("\uE70D", "下移", i >= 0 && i < order.Count - 1, () => MoveOrder(id, +1)));
+        var sw = new ToggleSwitch { IsChecked = on, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center };
+        sw.IsCheckedChanged += (_, _) =>
+        {
+            var v = sw.IsChecked == true;
+            if (id == "clock") _cfg.ShowClock = v;
+            else if (id == "weather") _cfg.ShowWeather = v;
+            else _cfg.ShowTimetable = v;
+            Save();
+            Rebuild();
+        };
+        right.Children.Add(sw);
+        grid.Children.Add(right);
+        Grid.SetColumn(right, 2);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.Parse("#22808080")),
+            Padding = new Thickness(12, 8),
+            Child = grid
+        };
+    }
+
+    private Control ArrowBtn(string glyph, string tip, bool enabled, Action click)
+    {
+        var b = new Border
+        {
+            Width = 26,
+            Height = 26,
+            CornerRadius = new CornerRadius(7),
+            Background = new SolidColorBrush(Color.Parse(enabled ? "#222EC4A6" : "#14808080")),
+            Opacity = enabled ? 1 : 0.4,
+            Cursor = new Cursor(enabled ? StandardCursorType.Hand : StandardCursorType.Arrow),
+            Child = new TextBlock
+            {
+                Text = glyph,
+                FontSize = 11,
+                FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets"),
+                Foreground = new SolidColorBrush(Color.Parse(enabled ? "#FF2EC4A6" : "#FF808080")),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        ToolTip.SetTip(b, tip);
+        if (enabled) b.PointerPressed += (_, e) => { e.Handled = true; click(); };
+        return b;
+    }
+
+    private void MoveOrder(string id, int delta)
+    {
+        var order = (_cfg.Order ?? IslandConfig.DefaultOrder()).ToList();
+        var i = order.IndexOf(id);
+        var j = i + delta;
+        if (i < 0 || j < 0 || j >= order.Count) return;
+        (order[i], order[j]) = (order[j], order[i]);
+        _cfg.Order = order;
+        Save();
+        Rebuild();
+    }
+
+    /// <summary>组件库里的一张卡片：已添加就是「移除」，没加就「添加」。</summary>
+    private Control LibCard(string id)
+    {
+        var (name, glyph, desc) = Meta(id);
+        var added = (_cfg.Order ?? IslandConfig.DefaultOrder()).Contains(id);
+
+        var inner = new StackPanel { Spacing = 4 };
+        inner.Children.Add(new TextBlock { Text = name, FontSize = 13, FontWeight = FontWeight.SemiBold });
+        inner.Children.Add(new TextBlock { Text = desc, FontSize = 11, Foreground = Brushes.Gray });
+
+        var act = new Button { Content = added ? "移出清单" : "加进清单", FontSize = 11, Padding = new Thickness(10, 3) };
+        act.Click += (_, _) =>
+        {
+            var order = (_cfg.Order ?? IslandConfig.DefaultOrder()).ToList();
+            if (order.Contains(id)) order.Remove(id); else order.Add(id);
+            _cfg.Order = order;
+            Save();
+            Rebuild();
+            act.Content = order.Contains(id) ? "移出清单" : "加进清单";
+        };
+        inner.Children.Add(act);
+
+        return new Border
+        {
+            Width = 200,
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.Parse("#22808080")),
+            Padding = new Thickness(12, 10),
+            Child = inner
+        };
+    }
+
     /// 字段按宽容策略认：科目名从 Subjects（对象带 Name 或纯字符串）、节次从 ClassPlans/每天/Classes
     /// 里取 Subject / SubjectId / SubjectName + StartTime / EndTime，按起始时间自动排出节次顺序。
     /// </summary>
@@ -469,6 +771,190 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
         return "";
     }
 
+    // ---------------- 档案 / 换课 / 临时课表 ----------------
+
+    /// <summary>编辑档案：课表档案名、导入 CSES、恢复默认，都在这儿。</summary>
+    private Control BuildProfilePage()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = "课表档案", FontSize = 18, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Gray });
+        panel.Children.Add(new TextBlock { Text = "整个学期就一份档案：档案名 + 每天科目 + 节次时间。", FontSize = 12, Foreground = Brushes.Gray });
+
+        var name = new TextBox { Text = _cfg.ProfileName, Width = 260, Watermark = "例：八年级 3 班 2027 春" };
+        name.TextChanged += (_, _) => { _cfg.ProfileName = name.Text ?? ""; Save(); };
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        grid.Children.Add(new TextBlock { Text = "档案名", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
+        name.Margin = new Thickness(0, 4, 0, 4);
+        Grid.SetColumn(name, 1);
+        grid.Children.Add(name);
+        panel.Children.Add(grid);
+
+        var info = new TextBlock
+        {
+            Text = $"当前档案：{(_cfg.ProfileName.Length == 0 ? "未命名" : _cfg.ProfileName)} · {_cfg.Periods.Count} 节 · {(_cfg.Subjects.Sum(s => s.Count(x => !string.IsNullOrWhiteSpace(x))))} 个科目格",
+            FontSize = 12,
+            Foreground = Brushes.Gray
+        };
+        panel.Children.Add(info);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var importBtn = Button("导入 CSES 档案", () => { });
+        importBtn.Click += async (_, _) => { await ImportCses(importBtn); Rebuild(); };
+        buttons.Children.Add(importBtn);
+        buttons.Children.Add(Button("恢复默认档案", () =>
+        {
+            _cfg.ProfileName = "";
+            _cfg.Periods = Period.Default();
+            _cfg.Subjects = IslandConfig.DefaultSubjects();
+            _cfg.TempDate = "";
+            _cfg.TempSubjects = new();
+            Save();
+            Rebuild();
+        }));
+        buttons.Children.Add(Button("立即刷新看板", Rebuild));
+        panel.Children.Add(buttons);
+
+        return new Border { Padding = new Thickness(4), Child = new ScrollViewer { Content = panel } };
+    }
+
+    /// <summary>换课：把某一天的课整体换到另一天（或整周互换），立刻上顶栏。</summary>
+    private Control BuildSwapPage()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = "换课", FontSize = 18, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Gray });
+        panel.Children.Add(new TextBlock { Text = "两天的课互调，改完立刻生效，可在下面撤销。", FontSize = 12, Foreground = Brushes.Gray });
+
+        var days = new[] { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
+        var a = new ComboBox { ItemsSource = days, SelectedIndex = 0, Width = 110 };
+        var b = new ComboBox { ItemsSource = days, SelectedIndex = 1, Width = 110 };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(a);
+        row.Children.Add(new TextBlock { Text = "⇄", FontSize = 16, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(b);
+        panel.Children.Add(row);
+
+        var status = new TextBlock { Text = "尚未换课", FontSize = 12, Foreground = Brushes.Gray };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(Button("互换这两天", () =>
+        {
+            var i = Math.Max(0, a.SelectedIndex);
+            var j = Math.Max(0, b.SelectedIndex);
+            if (i == j) { status.Text = "选了两天同一天，换不了"; return; }
+            (_cfg.Subjects[i], _cfg.Subjects[j]) = (_cfg.Subjects[j], _cfg.Subjects[i]);
+            _cfg.SwapLog.Add(i); _cfg.SwapLog.Add(j);
+            Save();
+            Rebuild();
+            status.Text = $"已把{days[i]}和{days[j]}的课表互换";
+        }));
+        buttons.Children.Add(Button("换今天 ↔ 明天", () =>
+        {
+            var i = ((int)DateTime.Now.DayOfWeek + 6) % 7;
+            var j = (i + 1) % 7;
+            (_cfg.Subjects[i], _cfg.Subjects[j]) = (_cfg.Subjects[j], _cfg.Subjects[i]);
+            _cfg.SwapLog.Add(i); _cfg.SwapLog.Add(j);
+            Save();
+            Rebuild();
+            status.Text = $"已把{days[i]}和{days[j]}的课表互换";
+        }));
+        buttons.Children.Add(Button("撤销上一次换课", () =>
+        {
+            if (_cfg.SwapLog.Count < 2) { status.Text = "没有可撤销的换课"; return; }
+            var j = _cfg.SwapLog[^1];
+            var i = _cfg.SwapLog[^2];
+            _cfg.SwapLog.RemoveRange(_cfg.SwapLog.Count - 2, 2);
+            (_cfg.Subjects[i], _cfg.Subjects[j]) = (_cfg.Subjects[j], _cfg.Subjects[i]);
+            Save();
+            Rebuild();
+            status.Text = $"已撤销{days[i]}和{days[j]}的互换";
+        }));
+        panel.Children.Add(buttons);
+        panel.Children.Add(status);
+
+        // 今天的课直接列出来，换完能当场对照
+        var today = DateTime.Now;
+        var preview = new TextBlock
+        {
+            Text = "今天：" + string.Join(" / ", _cfg.SubjectsOn(today).Select((s, i) => $"{(i < _cfg.Periods.Count ? _cfg.Periods[i].Name : $"第 {i + 1} 节")} {((string.IsNullOrWhiteSpace(s)) ? "—" : s)}")),
+            FontSize = 12,
+            Foreground = Brushes.Gray,
+            TextWrapping = TextWrapping.Wrap
+        };
+        panel.Children.Add(preview);
+
+        return new Border { Padding = new Thickness(4), Child = new ScrollViewer { Content = panel } };
+    }
+
+    /// <summary>临时课表：只覆盖某一天，其他天不动。</summary>
+    private Control BuildTempPage()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = "临时课表", FontSize = 18, FontWeight = FontWeight.SemiBold, Foreground = Brushes.Gray });
+        panel.Children.Add(new TextBlock { Text = "只改指定这一天的课，留空的格子沿用原课表。", FontSize = 12, Foreground = Brushes.Gray });
+
+        var date = new TextBox { Text = _cfg.TempDate.Length == 0 ? DateTime.Now.ToString("yyyy-MM-dd") : _cfg.TempDate, Width = 140 };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        row.Children.Add(new TextBlock { Text = "生效日期", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(date);
+        row.Children.Add(Button("设为今天", () => date.Text = DateTime.Now.ToString("yyyy-MM-dd")));
+        panel.Children.Add(row);
+
+        var baseDay = DateTime.TryParse(date.Text, out var d0) ? d0 : DateTime.Now;
+        var current = _cfg.SubjectsOn(baseDay);
+        var boxes = new List<TextBox>();
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        for (var i = 0; i < _cfg.Periods.Count; i++)
+        {
+            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+            var label = new TextBlock
+            {
+                Text = $"{_cfg.Periods[i].Name} {_cfg.Periods[i].Start}",
+                FontSize = 12,
+                Foreground = Brushes.Gray,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 10, 2)
+            };
+            Cell(label, 0, i);
+            grid.Children.Add(label);
+
+            var box = new TextBox
+            {
+                Text = i < current.Count ? current[i] : "",
+                Watermark = "沿用原课表",
+                Width = 200,
+                FontSize = 12
+            };
+            boxes.Add(box);
+            Cell(box, 1, i);
+            grid.Children.Add(box);
+        }
+        panel.Children.Add(grid);
+
+        var status = new TextBlock { Text = _cfg.TempDate.Length == 0 ? "当前没有临时课表" : $"临时课表生效于 {_cfg.TempDate}", FontSize = 12, Foreground = Brushes.Gray };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(Button("应用临时课表", () =>
+        {
+            var text = (date.Text ?? "").Trim();
+            if (!DateTime.TryParse(text, out var d)) { status.Text = "日期格式认不出，用 2027-01-01 这种写法"; return; }
+            _cfg.TempDate = d.ToString("yyyy-MM-dd");
+            _cfg.TempSubjects = boxes.Select(b => (b.Text ?? "").Trim()).ToList();
+            Save();
+            Rebuild();
+            status.Text = $"临时课表已生效：{_cfg.TempDate}";
+        }));
+        buttons.Children.Add(Button("清除临时课表", () =>
+        {
+            _cfg.TempDate = "";
+            _cfg.TempSubjects = new();
+            Save();
+            Rebuild();
+            status.Text = "已清除临时课表";
+        }));
+        panel.Children.Add(buttons);
+        panel.Children.Add(status);
+
+        return new Border { Padding = new Thickness(4), Child = new ScrollViewer { Content = panel } };
+    }
+
     private static Control Cell(Control c, int col, int row)
     {
         Grid.SetColumn(c, col);
@@ -512,6 +998,7 @@ internal sealed class IslandBar : Window
     private readonly TextBlock _weatherText = new();
     private readonly TextBlock _lesson = new();
     private readonly TextBlock _lessonSub = new();
+    private readonly Border _lessonDot = new();
     private readonly StackPanel _clockBlock = new();
     private readonly StackPanel _weatherBlock = new();
     private readonly StackPanel _lessonBlock = new();
@@ -542,59 +1029,91 @@ internal sealed class IslandBar : Window
             Tick();
             Dispatcher.UIThread.Post(Place, DispatcherPriority.Loaded);
             _timer.Start();
+            _hover.Tick += (_, _) => HoverTick();
+            _hover.Start();
         };
-        Closed += (_, _) => _timer.Stop();
+        Closed += (_, _) => { _timer.Stop(); _hover.Stop(); };
     }
 
     private Control Build()
     {
-        _clock.FontSize = 26 * _cfg.FontScale;
+        var s = _cfg.FontScale;
+
+        // 版式：时间（大号）→ 周五 01/01 → 天气 → 蓝色课程圆牌 → 课程文字，一条横排、不插分隔线
+        _clock.FontSize = 27 * s;
         _clock.FontWeight = FontWeight.SemiBold;
         _clock.FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI");
         _clock.Foreground = Brushes.White;
+        _clock.VerticalAlignment = VerticalAlignment.Center;
 
-        _date.FontSize = 11 * _cfg.FontScale;
-        _date.Opacity = 0.75;
-        _date.Foreground = Brushes.White;
-        _date.HorizontalAlignment = HorizontalAlignment.Center;
+        _date.FontSize = 14.5 * s;
+        _date.FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI");
+        _date.Foreground = new SolidColorBrush(Color.Parse("#F2FFFFFF"));
+        _date.VerticalAlignment = VerticalAlignment.Center;
 
+        _clockBlock.Orientation = Orientation.Horizontal;
+        _clockBlock.Spacing = 12 * s;
+        _clockBlock.VerticalAlignment = VerticalAlignment.Center;
         _clockBlock.Children.Add(_clock);
         _clockBlock.Children.Add(_date);
 
         _weatherGlyph.FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets");
-        _weatherGlyph.FontSize = 22 * _cfg.FontScale;
-        _weatherGlyph.Foreground = new SolidColorBrush(Color.Parse("#FFE9B44C"));
+        _weatherGlyph.FontSize = 20 * s;
+        _weatherGlyph.Foreground = Brushes.White;
         _weatherGlyph.VerticalAlignment = VerticalAlignment.Center;
 
-        _weatherText.FontSize = 13 * _cfg.FontScale;
+        _weatherText.FontSize = 14.5 * s;
+        _weatherText.FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI");
         _weatherText.Foreground = Brushes.White;
+        _weatherText.VerticalAlignment = VerticalAlignment.Center;
 
         _weatherBlock.Orientation = Orientation.Horizontal;
-        _weatherBlock.Spacing = 6 * _cfg.FontScale;
+        _weatherBlock.Spacing = 6 * s;
+        _weatherBlock.VerticalAlignment = VerticalAlignment.Center;
         _weatherBlock.Children.Add(_weatherGlyph);
         _weatherBlock.Children.Add(_weatherText);
 
-        _lesson.FontSize = 13 * _cfg.FontScale;
-        _lesson.FontWeight = FontWeight.SemiBold;
+        _lesson.FontSize = 14.5 * s;
+        _lesson.FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI");
         _lesson.Foreground = Brushes.White;
+        _lesson.VerticalAlignment = VerticalAlignment.Center;
 
-        _lessonSub.FontSize = 11 * _cfg.FontScale;
-        _lessonSub.Opacity = 0.72;
-        _lessonSub.Foreground = Brushes.White;
+        // 单行版式不再显示副标题
+        _lessonSub.IsVisible = false;
 
+        _lessonDot.Width = 30 * s;
+        _lessonDot.Height = 30 * s;
+        _lessonDot.CornerRadius = new CornerRadius(15 * s);
+        _lessonDot.Background = new SolidColorBrush(Color.Parse("#FF29A8E0"));
+        _lessonDot.VerticalAlignment = VerticalAlignment.Center;
+        _lessonDot.Child = new TextBlock
+        {
+            Text = "课",
+            FontFamily = new FontFamily("Microsoft YaHei UI,Segoe UI"),
+            FontSize = 13 * s,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        _lessonBlock.Orientation = Orientation.Horizontal;
+        _lessonBlock.Spacing = 10 * s;
+        _lessonBlock.VerticalAlignment = VerticalAlignment.Center;
+        _lessonBlock.Children.Add(_lessonDot);
         _lessonBlock.Children.Add(_lesson);
         _lessonBlock.Children.Add(_lessonSub);
 
         _row.Orientation = Orientation.Horizontal;
-        _row.Spacing = 14 * _cfg.FontScale;
+        _row.Spacing = 16 * s;
         _row.VerticalAlignment = VerticalAlignment.Center;
 
-        _shell.CornerRadius = new CornerRadius(14);
-        _shell.Background = new SolidColorBrush(Color.Parse("#B0121216"));
-        _shell.Padding = new Thickness(18 * _cfg.FontScale, 7 * _cfg.FontScale);
+        _shell.CornerRadius = new CornerRadius(10);
+        _shell.Background = new SolidColorBrush(Color.Parse("#CC1B1E22"));
+        _shell.Padding = new Thickness(22 * s, 9 * s);
         _shell.Child = _row;
 
-        // CI 同款：指针移入整条淡出，移开恢复
+        // CI 同款：指针移入整条淡出，而且是真穿透——鼠标能直接点到顶栏下面的内容
         _shell.Transitions = new Avalonia.Animation.Transitions
         {
             new Avalonia.Animation.DoubleTransition
@@ -603,10 +1122,10 @@ internal sealed class IslandBar : Window
                 Duration = TimeSpan.FromMilliseconds(160)
             }
         };
-        _shell.PointerEntered += (_, _) => _shell.Opacity = 0.28;
-        _shell.PointerExited += (_, _) => _shell.Opacity = 1;
-        PointerEntered += (_, _) => _shell.Opacity = 0.28;
-        PointerExited += (_, _) => _shell.Opacity = 1;
+        _shell.PointerEntered += (_, _) => SetGhost(true);
+        _shell.PointerExited += (_, _) => SetGhost(false);
+        PointerEntered += (_, _) => SetGhost(true);
+        PointerExited += (_, _) => SetGhost(false);
         LayoutRow();
         return _shell;
     }
@@ -619,6 +1138,70 @@ internal sealed class IslandBar : Window
         VerticalAlignment = VerticalAlignment.Center
     };
 
+    // ---------- CI 同款「指针移入淡化 + 点击穿透」 ----------
+
+    private readonly DispatcherTimer _hover = new() { Interval = TimeSpan.FromMilliseconds(110) };
+    private bool _ghosted;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out WinPoint p);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct WinPoint { public int X; public int Y; }
+
+    private const int GwlExStyle = -20;
+    private const long WsExTransparent = 0x20;
+    private const long WsExLayered = 0x80000;
+
+    /// <summary>轮询鼠标：在顶栏矩形内就淡化 + 穿透，移出就恢复。</summary>
+    private void HoverTick()
+    {
+        if (!IsVisible) return;
+        if (!GetCursorPos(out var p)) return;
+        var s = RenderScaling <= 0 ? 1 : RenderScaling;
+        var left = Position.X;
+        var top = Position.Y;
+        var right = left + Bounds.Width * s;
+        var bottom = top + Bounds.Height * s;
+        var inside = p.X >= left && p.X <= right && p.Y >= top && p.Y <= bottom;
+        SetGhost(inside);
+    }
+
+    private void SetGhost(bool on)
+    {
+        if (_ghosted == on) return;
+        _ghosted = on;
+        if (on)
+        {
+            _shell.Opacity = 0.25;
+            SetClickThrough(true);
+        }
+        else
+        {
+            SetClickThrough(false);
+            _shell.Opacity = 1;
+        }
+    }
+
+    private void SetClickThrough(bool on)
+    {
+        try
+        {
+            var h = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (h == IntPtr.Zero) return;
+            var style = GetWindowLongPtr(h, GwlExStyle).ToInt64();
+            var want = on ? (style | WsExTransparent | WsExLayered) : (style & ~WsExTransparent);
+            SetWindowLongPtr(h, GwlExStyle, new IntPtr(want));
+        }
+        catch { }
+    }
+
     /// <summary>配置变了就重新排一遍（开关/顺序/字号/课表内容都走这里）。</summary>
     public void Apply(IslandConfig cfg)
     {
@@ -629,21 +1212,27 @@ internal sealed class IslandBar : Window
         _date.IsVisible = cfg.ShowDate;
 
         var s = cfg.FontScale;
-        _clock.FontSize = 26 * s;
-        _date.FontSize = 11 * s;
-        _weatherGlyph.FontSize = 22 * s;
-        _weatherText.FontSize = 13 * s;
-        _lesson.FontSize = 13 * s;
+        _clock.FontSize = 27 * s;
+        _date.FontSize = 14.5 * s;
+        _weatherGlyph.FontSize = 20 * s;
+        _weatherText.FontSize = 14.5 * s;
+        _lesson.FontSize = 14.5 * s;
         _lessonSub.FontSize = 11 * s;
-        _row.Spacing = 14 * s;
-        _shell.Padding = new Thickness(18 * s, 7 * s);
+        _row.Spacing = 16 * s;
+        _shell.Padding = new Thickness(22 * s, 9 * s);
+        _lessonDot.Width = 30 * s;
+        _lessonDot.Height = 30 * s;
+        _lessonDot.CornerRadius = new CornerRadius(15 * s);
+        _lessonBlock.Spacing = 10 * s;
+        _weatherBlock.Spacing = 6 * s;
+        _clockBlock.Spacing = 12 * s;
 
         LayoutRow();
         Tick();
         Dispatcher.UIThread.Post(Place, DispatcherPriority.Loaded);
     }
 
-    /// <summary>按 cfg.Order 重排三块组件，顺带按顺序插分隔线。</summary>
+    /// <summary>按 cfg.Order 重排三块组件（单行版式，不插分隔线）。</summary>
     private void LayoutRow()
     {
         var blocks = new Dictionary<string, Control>
@@ -654,13 +1243,10 @@ internal sealed class IslandBar : Window
         };
 
         _row.Children.Clear();
-        var first = true;
         foreach (var id in _cfg.Order ?? IslandConfig.DefaultOrder())
         {
             if (!blocks.TryGetValue(id, out var block) || !block.IsVisible) continue;
-            if (!first) _row.Children.Add(Divider());
             _row.Children.Add(block);
-            first = false;
         }
     }
 
@@ -668,10 +1254,10 @@ internal sealed class IslandBar : Window
     {
         var now = DateTime.Now;
         var time = _cfg.Hour24
-            ? now.ToString(_cfg.ShowSeconds ? "HH:mm:ss" : "HH:mm")
-            : now.ToString(_cfg.ShowSeconds ? "h:mm:ss tt" : "h:mm tt");
+            ? now.ToString(_cfg.ShowSeconds ? "HH mm ss" : "HH mm")
+            : now.ToString(_cfg.ShowSeconds ? "h mm ss tt" : "h mm tt");
         _clock.Text = time;
-        _date.Text = now.ToString("M月d日 ") + Weekday(now);
+        _date.Text = $"{Weekday(now)} {now:MM/dd}";
 
         UpdateWeather();
         UpdateLesson(now);
@@ -687,19 +1273,30 @@ internal sealed class IslandBar : Window
             if (!File.Exists(path)) { _weatherText.Text = "天气同步中"; _weatherGlyph.Text = "\uE708"; return; }
             var w = JsonSerializer.Deserialize<WeatherSnapshot>(File.ReadAllText(path));
             if (w is null) return;
-            _weatherGlyph.Text = string.IsNullOrEmpty(w.glyph) ? "\uE708" : w.glyph;
-            _weatherText.Text = $"{w.temp:0}° {w.text}  {w.tmin:0}~{w.tmax:0}°";
+            _weatherGlyph.Text = GlyphOf(w.text);
+            _weatherText.Text = $"{w.temp:0} ℃";
         }
         catch { _weatherText.Text = "天气读取失败"; }
+    }
+
+    /// <summary>天气字形自己映射，别直接用天气源给的码位（不同字体会变成别的图案）。</summary>
+    private static string GlyphOf(string? text)
+    {
+        var t = text ?? "";
+        if (t.Contains("晴")) return "\uE706";
+        if (t.Contains("雨") || t.Contains("雷") || t.Contains("雹")) return "\uE9C4";
+        if (t.Contains("雪") || t.Contains("冰")) return "\uE9C6";
+        if (t.Contains("雾") || t.Contains("霾") || t.Contains("沙") || t.Contains("尘")) return "\uE9CA";
+        return "\uE753";
     }
 
     private void UpdateLesson(DateTime now)
     {
         if (!_cfg.ShowTimetable) return;
-        var dayIndex = ((int)now.DayOfWeek + 6) % 7; // 周一=0
-        var subjects = dayIndex < _cfg.Subjects.Count ? _cfg.Subjects[dayIndex] : new List<string>();
+        var subjects = _cfg.SubjectsOn(now);
         var periods = _cfg.Periods;
 
+        var hasAny = subjects.Any(s => !string.IsNullOrWhiteSpace(s));
         for (var i = 0; i < periods.Count; i++)
         {
             var p = periods[i];
@@ -707,7 +1304,7 @@ internal sealed class IslandBar : Window
             {
                 var name = i < subjects.Count && !string.IsNullOrWhiteSpace(subjects[i]) ? subjects[i] : "自习";
                 _lesson.Text = $"{p.Name} · {name}";
-                _lessonSub.Text = $"{p.Start}–{p.End}";
+                _lessonSub.Text = "";
                 return;
             }
         }
@@ -717,14 +1314,14 @@ internal sealed class IslandBar : Window
             if (now.TimeOfDay < periods[i].StartTime)
             {
                 var name = i < subjects.Count && !string.IsNullOrWhiteSpace(subjects[i]) ? subjects[i] : "自习";
-                _lesson.Text = $"下一节 {periods[i].Name} · {name}";
-                _lessonSub.Text = $"{periods[i].Start} 开始";
+                _lesson.Text = $"下一节 {name} {periods[i].Start}";
+                _lessonSub.Text = "";
                 return;
             }
         }
 
-        _lesson.Text = "今天课已上完";
-        _lessonSub.Text = "记得关投影";
+        _lesson.Text = hasAny ? "今天的课已结束。" : "今天没有课程。";
+        _lessonSub.Text = "";
     }
 
     private static string Weekday(DateTime d) => d.DayOfWeek switch
@@ -738,6 +1335,9 @@ internal sealed class IslandBar : Window
         _ => "周日"
     };
 
+    /// <summary>顶栏在屏幕上占的矩形（物理像素），提醒横幅贴着它往下排。</summary>
+    public static PixelRect LastRect { get; private set; }
+
     private void Place()
     {
         var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
@@ -745,8 +1345,17 @@ internal sealed class IslandBar : Window
         var wa = screen.WorkingArea;
         var scale = screen.Scaling <= 0 ? 1 : screen.Scaling;
         var w = (int)(Bounds.Width * scale);
-        Position = new PixelPoint(wa.X + (wa.Width - w) / 2, wa.Y + (int)(12 * scale));
+        var h = (int)(Bounds.Height * scale);
+        var x = wa.X + (wa.Width - w) / 2;
+        var y = wa.Y + (int)(12 * scale);
+        Position = new PixelPoint(x, y);
+        LastRect = new PixelRect(x, y, w, h);
     }
 }
+
+
+
+
+
 
 

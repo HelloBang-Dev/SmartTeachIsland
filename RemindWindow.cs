@@ -12,10 +12,34 @@ using System.Linq;
 
 namespace SmartTeachIsland;
 
-/// <summary>CI 同款提醒窗：无系统标题栏、圆角深色卡、顶部居中、自动消失。</summary>
+/// <summary>CI 同款横幅提醒：贴着顶栏下沿、与顶栏同宽同色，左边图标圆牌、中间标题+正文、底部倒计时条。</summary>
 public sealed class RemindWindow : Window
 {
+    private const double LifeMs = 5200;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private const uint SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
+
+    /// <summary>用 Win32 精确定位（Avalonia 的 Position 对这类窗不可靠）。</summary>
+    public void PlaceTo(int x, int y)
+    {
+        try
+        {
+            if (TryGetPlatformHandle() is { Handle: var h } && h != IntPtr.Zero)
+                SetWindowPos(h, Topmost ? HWND_TOPMOST : IntPtr.Zero, x, y, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            else
+                Position = new PixelPoint(x, y);
+        }
+        catch { }
+    }
+
     private readonly DispatcherTimer _life;
+    private readonly Border _fill = new();
+    private double _barWidth;
 
     public RemindWindow(string title, string message, string glyph, bool topmost)
     {
@@ -25,34 +49,48 @@ public sealed class RemindWindow : Window
         Topmost = topmost;
         ShowInTaskbar = false;
         CanResize = false;
-        SizeToContent = SizeToContent.WidthAndHeight;
+        SizeToContent = SizeToContent.Manual;
         WindowStartupLocation = WindowStartupLocation.Manual;
         Focusable = false;
 
         var accent = Color.Parse("#2EC4A6");
 
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+        // 与顶栏同宽：顶栏已经排好版就用它的实际宽度
+        var sc = 1.0;
+        var barW = 0.0;
+        try
+        {
+            var scr = Screens.Primary;
+            if (scr is not null && scr.Scaling > 0)
+            {
+                sc = scr.Scaling;
+                if (IslandBar.LastRect.Width > 0) barW = IslandBar.LastRect.Width / sc;
+            }
+        }
+        catch { }
+        Width = Math.Max(320, barW);
+        Height = 78;
+        _barWidth = Width - 36;
 
         var badge = new Border
         {
-            Width = 46,
-            Height = 46,
-            CornerRadius = new CornerRadius(12),
-            Background = new SolidColorBrush(Color.FromArgb(46, accent.R, accent.G, accent.B)),
+            Width = 38,
+            Height = 38,
+            CornerRadius = new CornerRadius(19),
+            Background = new SolidColorBrush(Color.FromArgb(40, accent.R, accent.G, accent.B)),
             VerticalAlignment = VerticalAlignment.Center,
             Child = new TextBlock
             {
                 Text = glyph,
                 FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets"),
-                FontSize = 21,
+                FontSize = 18,
                 Foreground = new SolidColorBrush(accent),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             }
         };
-        grid.Children.Add(badge);
 
-        var text = new StackPanel { Spacing = 5, Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        var text = new StackPanel { Spacing = 3, Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         text.Children.Add(new TextBlock
         {
             Text = title,
@@ -67,39 +105,81 @@ public sealed class RemindWindow : Window
             FontSize = 13,
             Foreground = new SolidColorBrush(Color.Parse("#C7CBD2")),
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 560,
-            LineHeight = 20
+            LineHeight = 19
         });
+
+        var line = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), VerticalAlignment = VerticalAlignment.Center };
+        line.Children.Add(badge);
         Grid.SetColumn(text, 1);
-        grid.Children.Add(text);
+        line.Children.Add(text);
 
-        var card = new Border
+        _fill.HorizontalAlignment = HorizontalAlignment.Left;
+        _fill.CornerRadius = new CornerRadius(2);
+        _fill.Background = new SolidColorBrush(accent);
+        _fill.Width = _barWidth;
+
+        var track = new Grid { Height = 4, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 8) };
+        track.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Color.Parse("#F2161922")),
-            BorderBrush = new SolidColorBrush(Color.Parse("#26FFFFFF")),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(24, 20),
-            Child = grid
-        };
-        Content = card;
+            Background = new SolidColorBrush(Color.Parse("#26FFFFFF")),
+            CornerRadius = new CornerRadius(2)
+        });
+        track.Children.Add(_fill);
 
+        var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        root.Children.Add(line);
+        Grid.SetRow(track, 1);
+        root.Children.Add(track);
+
+        Content = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Color.Parse("#CC1B1E22")),
+            Padding = new Thickness(18, 10, 18, 0),
+            Child = root
+        };
+
+        // 从顶栏下沿滑下来 + 淡入
         Opacity = 0;
-        card.Transitions = new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = TimeSpan.FromMilliseconds(160) } };
+        RenderTransform = new TranslateTransform(0, -10);
+        Transitions = new Transitions
+        {
+            new DoubleTransition { Property = OpacityProperty, Duration = TimeSpan.FromMilliseconds(180) },
+            new DoubleTransition { Property = TranslateTransform.YProperty, Duration = TimeSpan.FromMilliseconds(180) }
+        };
 
         Opened += (_, _) => Dispatcher.UIThread.Post(() =>
         {
-            var area = Screens.Primary?.WorkingArea ?? new PixelRect(0, 0, 1920, 1080);
-            var sc = RenderScaling <= 0 ? 1 : RenderScaling;
-            var w = (int)(Bounds.Width * sc);
-            var h = (int)(Bounds.Height * sc);
-            if (w <= 0) w = (int)(620 * sc);
-            if (h <= 0) h = (int)(100 * sc);
-            Position = new PixelPoint(area.X + Math.Max(0, (area.Width - w) / 2), area.Y + 80);
+            // 这时才拿得到真实的 RenderScaling：按顶栏实际宽度对齐
+            var sc2 = RenderScaling <= 0 ? 1 : RenderScaling;
+            var px = IslandBar.LastRect.Width;
+            if (px > 0)
+            {
+                var want = Math.Max(320, px / sc2);
+                if (Math.Abs(Width - want) > 1)
+                {
+                    Width = want;
+                    _barWidth = want - 36;
+                    _fill.Width = _barWidth;
+                }
+            }
             Opacity = 1;
+            if (RenderTransform is TranslateTransform t) t.Y = 0;
+            Reminders.Relayout();
         }, DispatcherPriority.Loaded);
 
-        _life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+        // 倒计时进度条
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        tick.Tick += (_, _) =>
+        {
+            var left = 1 - sw.Elapsed.TotalMilliseconds / LifeMs;
+            _fill.Width = Math.Max(0, _barWidth * left);
+        };
+        tick.Start();
+        Closed += (_, _) => tick.Stop();
+
+        _life = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(LifeMs) };
         _life.Tick += (_, _) =>
         {
             _life.Stop();
@@ -235,7 +315,6 @@ public static class ReminderEngine
                     var subject = SubjectOf(now, i);
                     Reminders.ShowProvider("lesson", "上课提醒",
                         string.IsNullOrWhiteSpace(subject) ? "上课时间到了，请回到座位。" : $"《{subject}》上课时间到了，请回到座位。");
-                    if (Reminders.Cfg.Voice) Speak($"上课提醒，{subject}，现在开始上课");
                 }
             }
 
@@ -247,7 +326,6 @@ public static class ReminderEngine
                     if (i == periods.Count - 1)
                     {
                         Reminders.ShowProvider("school-end", "放学提醒", "今天的课程已经结束，请整理好物品，路上注意安全。");
-                        if (Reminders.Cfg.Voice) Speak("放学提醒，今天的课程已经结束");
                     }
                     else
                     {
@@ -275,23 +353,10 @@ public static class ReminderEngine
         if (string.IsNullOrWhiteSpace(hhmm)) return null;
         return TimeSpan.TryParse(hhmm.Trim(), out var t) ? t : null;
     }
-
-    private static void Speak(string text)
-    {
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell",
-                Arguments = $"-NoProfile -Command \"Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate=0; $s.Speak('{text.Replace("'", "''")}')\"",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            System.Diagnostics.Process.Start(psi);
-        }
-        catch { }
-    }
 }
+
+
+
 
 
 
