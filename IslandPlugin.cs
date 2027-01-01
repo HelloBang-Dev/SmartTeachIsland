@@ -110,6 +110,8 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     {
         _host = host;
         Load();
+        Reminders.Load();
+        ReminderEngine.Attach(_cfg);
         StartWatch();
         Dispatcher.UIThread.Post(Show);
     }
@@ -117,6 +119,7 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     public void OnUnload()
     {
         StopWatch();
+        ReminderEngine.Detach();
         Dispatcher.UIThread.Post(() => _bar?.Close());
         _bar = null;
     }
@@ -227,6 +230,7 @@ public sealed class IslandPlugin : IStpPlugin, IStpSettingsPlugin
     public IEnumerable<StpSettingsPage> GetSettingsPages()
     {
         yield return new StpSettingsPage("island", "SmartTeachIsland", "\uE823", BuildPage);
+        yield return new StpSettingsPage("reminder", "提醒设置", "\uE7ED", Reminders.BuildPage);
     }
 
     // ---------------- 设置页 ----------------
@@ -589,6 +593,20 @@ internal sealed class IslandBar : Window
         _shell.Background = new SolidColorBrush(Color.Parse("#B0121216"));
         _shell.Padding = new Thickness(18 * _cfg.FontScale, 7 * _cfg.FontScale);
         _shell.Child = _row;
+
+        // CI 同款：指针移入整条淡出，移开恢复
+        _shell.Transitions = new Avalonia.Animation.Transitions
+        {
+            new Avalonia.Animation.DoubleTransition
+            {
+                Property = Visual.OpacityProperty,
+                Duration = TimeSpan.FromMilliseconds(160)
+            }
+        };
+        _shell.PointerEntered += (_, _) => _shell.Opacity = 0.28;
+        _shell.PointerExited += (_, _) => _shell.Opacity = 1;
+        PointerEntered += (_, _) => _shell.Opacity = 0.28;
+        PointerExited += (_, _) => _shell.Opacity = 1;
         LayoutRow();
         return _shell;
     }
@@ -730,4 +748,5 @@ internal sealed class IslandBar : Window
         Position = new PixelPoint(wa.X + (wa.Width - w) / 2, wa.Y + (int)(12 * scale));
     }
 }
+
 
